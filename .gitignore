@@ -1,0 +1,4 @@
+temp/
+*.env
+*.json
+.DS_Store
