@@ -1,366 +1,232 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"log"
-	"math"
-	"os"
 	"os/exec"
-	"path/filepath"
+	"pitch/midi"
+	"sort"
 	"strings"
-	"sync"
-
-	smf "gitlab.com/gomidi/midi/v2/smf"
 )
 
-func trimVideo(inputPath string, outputPath string, startTime float32, endTime float32) error {
-	if endTime-startTime <= 0 {
-		return fmt.Errorf("Invalid duration")
+// We need to handle audio and video seperately!
+// Video should be dead simple concatenation
+// Audio we can get fancy
+//
+// ffmpeg -i ../temp/pingpong/A1.mp4 -frames:v 1 firstframe.png
+
+//	ffmpeg \
+//	  -i ../temp/pingpong/A3.mp4 \
+//	  -i ../temp/pingpong/C3.mp4 \
+//	  -loop 1 -t 3 -i firstframe.png \
+//	  -filter_complex "
+//	    [0:v]setpts=PTS-STARTPTS[v0];
+//	    [1:v]trim=0:4,setpts=PTS-STARTPTS[v1];
+//	    [2:v]fps=30,setpts=PTS-STARTPTS[v2];
+//	    [v0][v1][v2]concat=n=3:v=1:a=0[v]
+//	  " \
+//	  -map "[v]" -an \
+//	  -c:v libx264 -pix_fmt yuv420p -r 30 output.mp4
+//
+//	type NoteJSON struct {
+//		Channel       uint8  `json:"channel"`
+//		Key           uint8  `json:"key"`
+//		Name          string `json:"name"`
+//		Velocity      uint8  `json:"velocity"`
+//		StartTick     uint64 `json:"start_tick"`
+//		EndTick       uint64 `json:"end_tick"`
+//		DurationTicks uint64 `json:"duration_ticks"`
+//	}
+func BuildAudioCommand(notes []midi.NoteJSON, bpm float64, limit int) []string {
+	var args []string
+	var filters []string
+	var amixInputs []string
+
+	// Determine total duration to build our base
+	var totalSeconds float64
+	if limit < 1 {
+		limit = len(notes)
 	}
-
-	cmd := exec.Command("ffmpeg",
-		"-ss", fmt.Sprintf("%.2f", startTime),
-		"-to", fmt.Sprintf("%.2f", endTime),
-		"-i", inputPath,
-		"-c", "copy",
-		outputPath,
-	)
-
-	log.Println(cmd)
-
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("ffmpeg error: %v\nOutput: %s", err, string(output))
-	}
-
-	return nil
-}
-
-func pingPong(inputPath string, outputPath string) error {
-	// Temp reversed file
-	reversedPath := strings.TrimSuffix(outputPath, filepath.Ext(outputPath)) + "_reversed.mp4"
-
-	// Step 1: Reverse video + audio
-	cmd1 := exec.Command("ffmpeg",
-		"-i", inputPath,
-		"-vf", "reverse",
-		"-af", "areverse",
-		reversedPath,
-	)
-	if output, err := cmd1.CombinedOutput(); err != nil {
-		return fmt.Errorf("ffmpeg reverse error: %v\nOutput: %s", err, string(output))
-	}
-
-	// Step 2: Concatenate forward + reverse
-	cmd2 := exec.Command("ffmpeg",
-		"-i", inputPath,
-		"-i", reversedPath,
-		"-filter_complex", "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[outv][outa]",
-		"-map", "[outv]",
-		"-map", "[outa]",
-		outputPath,
-	)
-	if output, err := cmd2.CombinedOutput(); err != nil {
-		return fmt.Errorf("ffmpeg concat error: %v\nOutput: %s", err, string(output))
-	}
-
-	// Optionally clean up temp file
-	_ = os.Remove(reversedPath)
-
-	return nil
-}
-
-var noteToSemitone = map[string]int{
-	"C": 0, "C#": 1, "Db": 1, "D": 2,
-	"D#": 3, "Eb": 3, "E": 4, "F": 5,
-	"F#": 6, "Gb": 6, "G": 7, "G#": 8,
-	"Ab": 8, "A": 9, "A#": 10, "Bb": 10,
-	"B": 11,
-}
-
-var allNotes = []string{"Ab", "A", "A#", "Bb", "B", "C", "C#", "Db", "D", "D#", "Eb", "E", "F", "F#", "Gb", "G", "G#"}
-
-func parseNote(note string) (int, int, error) {
-
-	i := len(note) - 1
-	for i >= 0 && note[i] >= '0' && note[i] <= '9' {
-		i--
-	}
-	letter := note[:i+1]
-	octave := note[i+1:]
-
-	val, ok := noteToSemitone[letter]
-	if !ok {
-		return 0, 0, fmt.Errorf("invalid note: %s", note)
-	}
-
-	var oct int
-	_, err := fmt.Sscanf(octave, "%d", &oct)
-	if err != nil {
-		return 0, 0, fmt.Errorf("invalid octave: %s", note)
-	}
-	return val, oct, nil
-}
-
-func noteToMultiplier(inputTone string, outputTone string, base string) (float64, error) {
-	baseSemi, baseOct, err := parseNote(base)
-	if err != nil {
-		return 0, err
-	}
-	inSemi, inOct, err := parseNote(inputTone)
-	if err != nil {
-		return 0, err
-	}
-	outSemi, outOct, err := parseNote(outputTone)
-	if err != nil {
-		return 0, err
-	}
-
-	baseVal := baseOct*12 + baseSemi
-	inVal := inOct*12 + inSemi
-	outVal := outOct*12 + outSemi
-
-	// difference in semitones between output and input
-	diff := (outVal - baseVal) - (inVal - baseVal)
-	return math.Pow(2.0, float64(diff)/12.0), nil
-}
-
-func videoToPitch(inputPath string, outputPath string, inputTone string, outputTone string) error {
-	speedFactor, err := noteToMultiplier(inputTone, outputTone, "C4")
-	if err != nil {
-		return err
-	}
-	log.Printf("Applying speed factor: %.4f\n", speedFactor)
-	return changeVideoSpeed(inputPath, outputPath, float32(speedFactor))
-}
-
-func changeVideoSpeed(inputPath string, outputPath string, speedFactor float32) error {
-	if speedFactor <= 0 {
-		return fmt.Errorf("invalid speedFactor: %.2f", speedFactor)
-	}
-
-	videoFilter := fmt.Sprintf("setpts=%f*PTS", 1.0/speedFactor)
-
-	audioFilter := fmt.Sprintf("asetrate=44100*%f,aresample=44100", speedFactor)
-
-	complexFilter := fmt.Sprintf("[0:v]%s[v];[0:a]%s[a]", videoFilter, audioFilter)
-
-	cmd := exec.Command("ffmpeg",
-		"-i", inputPath,
-		"-filter_complex", complexFilter,
-		"-map", "[v]",
-		"-map", "[a]",
-		"-preset", "veryfast",
-		"-threads", "1", // otherwise ffmpeg will assign too many resources to the first few goroutines
-		outputPath,
-	)
-
-	log.Println(cmd)
-
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("ffmpeg error: %v\nOutput: %s", err, string(output))
-	}
-	return nil
-}
-
-func createNotemap(inputPath string, inputTone string, lowOctave int, highOctave int) error {
-
-	notemapDir := strings.SplitN(inputPath, ".", 2)[0]
-	err := os.MkdirAll(notemapDir, os.ModePerm)
-	if err != nil {
-		return fmt.Errorf("Could not create notemap directory:%s", err)
-	}
-
-	var notemapWG sync.WaitGroup
-	for i := lowOctave; i < highOctave+1; i++ {
-		for j := range allNotes {
-			note := fmt.Sprintf("%s%d", allNotes[j], i)
-			notemapWG.Go(func() { videoToPitch(inputPath, filepath.Join(notemapDir, note+".mp4"), inputTone, note) })
-			// Parallelizing saves <2s because ffmpeg is so optimized
-			// Fun to watch btop while this runs
+	for i, n := range notes {
+		if i >= limit {
+			break
+		}
+		endSec := ticksToSeconds(n.EndTick, bpm)
+		if endSec > totalSeconds {
+			totalSeconds = endSec
 		}
 	}
-	notemapWG.Wait()
-	return nil
-}
+	// Silent audio track to overlay on top of
+	args = append(args, "-f", "lavfi", "-t", fmt.Sprintf("%.3f", totalSeconds), "-i", "anullsrc=r=44100:cl=stereo")
+	amixInputs = append(amixInputs, "[0:a]")
 
-// ---------- JSON shapes you control (clean summary) ----------
+	for i, n := range notes {
+		if i >= limit {
+			break
+		}
+		inputIndex := i + 1
+		args = append(args, "-stream_loop", "-1", "-i", fmt.Sprintf("temp/pingpong/%s.mp4", n.Name))
 
-type NoteJSON struct {
-	Channel       uint8  `json:"channel"`
-	Key           uint8  `json:"key"`
-	Name          string `json:"name"`
-	Velocity      uint8  `json:"velocity"`
-	StartTick     uint64 `json:"start_tick"`
-	EndTick       uint64 `json:"end_tick"`
-	DurationTicks uint64 `json:"duration_ticks"`
-}
+		startSec := ticksToSeconds(n.StartTick, bpm)
+		durationSec := ticksToSeconds(n.DurationTicks, bpm)
 
-type TrackJSON struct {
-	Index       int        `json:"index"`
-	Name        string     `json:"name,omitempty"`
-	ChannelProg *uint8     `json:"program,omitempty"`
-	ProgramName string     `json:"program_name,omitempty"`
-	Notes       []NoteJSON `json:"notes"`
-}
-
-type FileJSON struct {
-	Path   string      `json:"path"`
-	Format int         `json:"format"`
-	PPQ    int         `json:"ppq"`
-	Tracks []TrackJSON `json:"tracks"`
-}
-
-// ---------- Helpers ----------
-
-var pitchClass = [...]string{"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"}
-
-// MIDI note number → name (C4 = 60 using MIDI standard; octave = (n/12)-1)
-func midiKeyName(k uint8) string {
-	pc := pitchClass[int(k)%12]
-	oct := int(k)/12 - 1
-	return fmt.Sprintf("%s%d", pc, oct)
-}
-
-// ---------- Core: read & summarize ----------
-
-func ReadMIDIToJSON(path string) (FileJSON, error) {
-	m, err := smf.ReadFile(path)
-	if err != nil {
-		return FileJSON{}, fmt.Errorf("read midi: %w", err)
-	}
-
-	// PPQ (ticks per quarter) – only when MetricTicks is used (most SMFs)
-	ppq := 0
-	if mt, ok := m.TimeFormat.(smf.MetricTicks); ok {
-		ppq = int(mt.Resolution())
-	}
-
-	out := FileJSON{
-		Path:   filepath.Base(path),
-		Format: int(m.Format()),
-		PPQ:    ppq,
-	}
-
-	for ti, track := range m.Tracks {
-		var (
-			absTicks     uint64
-			trackName    string
-			ch, program  uint8
-			progSet      bool
-			notes        []NoteJSON
-			activeStarts = make(map[[2]uint8]struct { // (channel,key) → start info
-				start uint64
-				vel   uint8
-			})
+		filter := fmt.Sprintf(
+			"[%d:a]atrim=0:%.3f,asetpts=PTS-STARTPTS,adelay=%.0f|%.0f[a%d]",
+			inputIndex,
+			durationSec,
+			startSec*1000,
+			startSec*1000,
+			inputIndex,
 		)
-
-		for _, ev := range track {
-			absTicks += uint64(ev.Delta)
-			msg := ev.Message
-
-			// Capture human-friendly metadata where available
-			switch {
-			case msg.GetMetaTrackName(&trackName):
-				continue
-			case msg.GetMetaInstrument(&trackName):
-				continue
-			case msg.GetProgramChange(&ch, &program):
-				progSet = true
-				continue
-			}
-
-			// Notes: handle NoteOn/NoteOff (and NoteOn with velocity 0 as NoteOff)
-			var key, vel uint8
-			switch {
-			case msg.GetNoteOn(&ch, &key, &vel):
-				if vel == 0 {
-					// Treat as NoteOff
-					k := [2]uint8{ch, key}
-					if st, ok := activeStarts[k]; ok {
-						notes = append(notes, NoteJSON{
-							Channel:       ch,
-							Key:           key,
-							Name:          midiKeyName(key),
-							Velocity:      st.vel,
-							StartTick:     st.start,
-							EndTick:       absTicks,
-							DurationTicks: absTicks - st.start,
-						})
-						delete(activeStarts, k)
-					}
-				} else {
-					// Start a note
-					activeStarts[[2]uint8{ch, key}] = struct {
-						start uint64
-						vel   uint8
-					}{start: absTicks, vel: vel}
-				}
-
-			case msg.GetNoteOff(&ch, &key, &vel):
-				k := [2]uint8{ch, key}
-				if st, ok := activeStarts[k]; ok {
-					notes = append(notes, NoteJSON{
-						Channel:       ch,
-						Key:           key,
-						Name:          midiKeyName(key),
-						Velocity:      st.vel,
-						StartTick:     st.start,
-						EndTick:       absTicks,
-						DurationTicks: absTicks - st.start,
-					})
-					delete(activeStarts, k)
-				}
-			}
-		}
-
-		// (Optional) if any notes are still "open", you could close them at last tick, but
-		// in well-formed files the NoteOff/NoteOn(vel=0) should arrive.
-
-		var progPtr *uint8
-		var progName string
-		if progSet {
-			progPtr = &program
-			// If you want GM names, you can define your own small map here,
-			// or rely on your synth. Leaving as empty string by default.
-			progName = ""
-		}
-
-		out.Tracks = append(out.Tracks, TrackJSON{
-			Index:       ti,
-			Name:        trackName,
-			ChannelProg: progPtr,
-			ProgramName: progName,
-			Notes:       notes,
-		})
+		filters = append(filters, filter)
+		amixInputs = append(amixInputs, fmt.Sprintf("[a%d]", inputIndex))
 	}
 
-	return out, nil
+	filterComplex := fmt.Sprintf("%s; %s amix=inputs=%d:normalize=0[outa]",
+		strings.Join(filters, "; "),
+		strings.Join(amixInputs, ""),
+		len(amixInputs),
+	)
+
+	args = append(args,
+		"-filter_complex", filterComplex,
+		"-map", "[outa]",
+		"-c:a", "aac",
+		"outputAudio.mp4",
+	)
+
+	return args
+}
+
+func SequenceMIDI(inputMidiPath string) {
+
+	BPM := 40.0
+	fj, err := midi.ReadMIDIToJSON(inputMidiPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	notes := fj.Tracks[1].Notes
+
+	sort.Slice(notes, func(i int, j int) bool {
+		return notes[i].StartTick < notes[j].StartTick
+	}) //They're probably already sorted but whatever
+
+	args := BuildAudioCommand(notes, BPM, 20)
+	cmd := exec.Command("ffmpeg", args...)
+
+	log.Println(cmd)
+
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		fmt.Println(err)
+	}
+
+	fmt.Println(output)
+
+	return
+
+	type VideoClip struct {
+		StartTick     uint64 `json:"start_tick"`
+		EndTick       uint64 `json:"end_tick"`
+		Source        string `json:"source"`
+		DurationTicks uint64 `json:"duration_ticks"`
+	}
+	// TODO: check if we need a +1 padding around all tick differentials
+	// WELCOME TO THE SWAMP OF OFF-BY-ONE ERRORS
+	// Ultimately, since ticks are shorter than frames, this is providing a great deal of uneccesary overhead.
+	sequence := []VideoClip{}
+	if notes[0].StartTick > 0 {
+		sequence = append(sequence, VideoClip{StartTick: 0, EndTick: notes[0].StartTick - 1, Source: "firstframe.png", DurationTicks: notes[0].StartTick - 1})
+	}
+
+	// Jesus
+	for i, _ := range notes {
+		// fmt.Printf("%s starts at %d\n", notes[i].Name, notes[i].StartTick)
+		if i > len(notes)-2 {
+			sequence = append(sequence, VideoClip{StartTick: notes[i].StartTick, EndTick: notes[i].EndTick, Source: notes[i].Name + ".mp4", DurationTicks: notes[i].EndTick - notes[i].StartTick})
+			break
+		}
+		if int(notes[i+1].StartTick)-int(notes[i].EndTick) > 1 { // If the next note's start tick is more than 1 away
+			sequence = append(sequence, VideoClip{StartTick: notes[i].StartTick, EndTick: notes[i].EndTick, Source: notes[i].Name + ".mp4", DurationTicks: notes[i].EndTick - notes[i].StartTick})
+			sequence = append(sequence, VideoClip{StartTick: notes[i].EndTick + 1, EndTick: notes[i+1].StartTick - 1, Source: "firstframe.png", DurationTicks: notes[i+1].StartTick - notes[i].EndTick - 2})
+		} else if int(notes[i+1].StartTick)-int(notes[i].EndTick) < 0 { // If the next note overlaps with this one, cut our note short
+			sequence = append(sequence, VideoClip{StartTick: notes[i].StartTick, EndTick: notes[i+1].StartTick - 1, Source: notes[i].Name + ".mp4", DurationTicks: notes[i+1].StartTick - notes[i].StartTick - 1})
+		} else {
+			sequence = append(sequence, VideoClip{StartTick: notes[i].StartTick, EndTick: notes[i].EndTick, Source: notes[i].Name + ".mp4", DurationTicks: notes[i].EndTick - notes[i].StartTick})
+		}
+	}
+
+	command := "ffmpeg"
+	filter_complex := "-filter_complex \""
+	filter_complex_ext := ""
+	for i, _ := range sequence {
+		if i > 100 {
+			break
+		}
+		fmt.Println(sequence[i])
+		if sequence[i].Source == "firstframe.png" {
+			command = fmt.Sprintf("%s -loop 1 -t %.2f -i temp/pingpong/firstframe.png", command, ticksToSeconds(sequence[i].DurationTicks, BPM))
+			filter_complex = fmt.Sprintf("%s [%d:v]fps=30,setpts=PTS-STARTPTS[v%d];", filter_complex, i, i)
+		} else {
+			command = fmt.Sprintf("%s -i %s", command, "temp/pingpong/"+sequence[i].Source)
+			filter_complex = fmt.Sprintf("%s [%d:v]trim=0:%.2f,setpts=PTS-STARTPTS[v%d];", filter_complex, i, ticksToSeconds(sequence[i].DurationTicks, BPM), i)
+		}
+		filter_complex_ext = fmt.Sprintf("%s[v%d]", filter_complex_ext, i)
+	}
+	command = fmt.Sprintf("%s %s %sconcat=n=%d:v=1:a=0[v] \" -map \"[v]\" -an -c:v libx264 -pix_fmt yuv420p -r 30 testink.mp4", command, filter_complex, filter_complex_ext, 101)
+
+	fmt.Println(command)
+}
+
+func ticksToSeconds(ticks uint64, bpm float64) float64 {
+	// Convert ticks to seconds based on BPM
+	// Assuming 960 ticks per quarter note (common MIDI resolution)
+	ticksPerQuarterNote := 960.0
+	secondsPerQuarterNote := 60.0 / bpm
+	return float64(ticks) * secondsPerQuarterNote / ticksPerQuarterNote
+}
+
+func getVideoDuration(filepath string) (float64, error) {
+	cmd := exec.Command("ffprobe",
+		"-v", "error",
+		"-show_entries", "format=duration",
+		"-of", "default=noprint_wrappers=1:nokey=1",
+		filepath)
+
+	output, err := cmd.Output()
+	if err != nil {
+		return 0, err
+	}
+
+	var duration float64
+	fmt.Sscanf(strings.TrimSpace(string(output)), "%f", &duration)
+	return duration, nil
 }
 
 func main() {
-	fj, err := ReadMIDIToJSON("midi/desafinado.mid")
-	if err != nil {
-		log.Fatal(err)
-	}
 
+	SequenceMIDI("inputs/bach-liszt-prelud.mid")
+	//ffmpeg -i input.mp4 -vf "scale=1920:1080,fps=60" -vframes 1 firstframe.png
+	//ffmpeg -loop 1 -i firstframe.png -f lavfi -t 180 \
+	// -i anullsrc=channel_layout=stereo:sample_rate=44100 \
+	// -shortest -r 60 -s 1920x1080 \
+	// -c:v libx264 -preset ultrafast -crf 18 -pix_fmt yuv420p \
+	// -c:a aac -b:a 192k \
+	// output.mp4
 	// create file
-	outFile, err := os.Create("desafinado.json")
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer outFile.Close()
+	// outFile, err := os.Create("bach-liszt-prelud.json")
+	// if err != nil {
+	// 	log.Fatal(err)
+	// }
+	// defer outFile.Close()
 
-	// pretty-print JSON
-	enc := json.NewEncoder(outFile)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(fj); err != nil {
-		log.Fatal(err)
-	}
-
-	fmt.Println("Wrote desafinado.json")
+	// // pretty-print JSON
+	// enc := json.NewEncoder(outFile)
+	// enc.SetIndent("", "  ")
+	// if err := enc.Encode(fj); err != nil {
+	// 	log.Fatal(err)
+	// }
 
 	// err := trimVideo("inputs/input.mp4", "temp/trimmed.mp4", 3, 4)
 	// if err != nil {
