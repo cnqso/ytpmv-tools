@@ -21,7 +21,7 @@ TODO:
   * MIDI sequence concatenation
   * Drum support
   * Robust configuration language
-  *
+  * Make pingpong looping more seamless
 
 POTE:
   * Automatic pitch detection

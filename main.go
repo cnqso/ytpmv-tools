@@ -109,7 +109,7 @@ func BuildAudioTrackFromMIDI(notes []midi.NoteJSON, bpm float64, limit int) (str
 	return outputDir, nil
 }
 
-func SequenceMIDI(inputMidiPath string) {
+func SequenceMIDITrack(inputMidiPath string, trackIndex int) {
 
 	BPM := 90.0
 	fj, err := midi.ReadMIDIToJSON(inputMidiPath)
@@ -117,7 +117,7 @@ func SequenceMIDI(inputMidiPath string) {
 		log.Fatal(err)
 	}
 
-	notes := fj.Tracks[1].Notes
+	notes := fj.Tracks[trackIndex].Notes
 
 	sort.Slice(notes, func(i int, j int) bool {
 		return notes[i].StartTick < notes[j].StartTick
@@ -212,7 +212,7 @@ func getVideoDuration(filepath string) (float64, error) {
 
 func main() {
 
-	SequenceMIDI("inputs/desafinado.mid")
+	SequenceMIDITrack("inputs/desafinado.mid", 1)
 	//ffmpeg -i input.mp4 -vf "scale=1920:1080,fps=60" -vframes 1 firstframe.png
 	//ffmpeg -loop 1 -i firstframe.png -f lavfi -t 180 \
 	// -i anullsrc=channel_layout=stereo:sample_rate=44100 \
