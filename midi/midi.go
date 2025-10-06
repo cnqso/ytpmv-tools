@@ -3,38 +3,10 @@ package midi
 import (
 	"fmt"
 	"path/filepath"
+	"pitch/types"
 
 	smf "gitlab.com/gomidi/midi/v2/smf"
 )
-
-// ---------- JSON shapes you control (clean summary) ----------
-
-type NoteJSON struct {
-	Channel       uint8  `json:"channel"`
-	Key           uint8  `json:"key"`
-	Name          string `json:"name"`
-	Velocity      uint8  `json:"velocity"`
-	StartTick     uint64 `json:"start_tick"`
-	EndTick       uint64 `json:"end_tick"`
-	DurationTicks uint64 `json:"duration_ticks"`
-}
-
-type TrackJSON struct {
-	Index       int        `json:"index"`
-	Name        string     `json:"name,omitempty"`
-	ChannelProg *uint8     `json:"program,omitempty"`
-	ProgramName string     `json:"program_name,omitempty"`
-	Notes       []NoteJSON `json:"notes"`
-}
-
-type FileJSON struct {
-	Path   string      `json:"path"`
-	Format int         `json:"format"`
-	PPQ    int         `json:"ppq"`
-	Tracks []TrackJSON `json:"tracks"`
-}
-
-// ---------- Helpers ----------
 
 var pitchClass = [...]string{"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"}
 
@@ -47,10 +19,10 @@ func midiKeyName(k uint8) string {
 
 // ---------- Core: read & summarize ----------
 
-func ReadMIDIToJSON(path string) (FileJSON, error) {
+func ReadMIDIToJSON(path string) (types.FileJSON, error) {
 	m, err := smf.ReadFile(path)
 	if err != nil {
-		return FileJSON{}, fmt.Errorf("read midi: %w", err)
+		return types.FileJSON{}, fmt.Errorf("read midi: %w", err)
 	}
 
 	// PPQ (ticks per quarter) – only when MetricTicks is used (most SMFs)
@@ -59,7 +31,7 @@ func ReadMIDIToJSON(path string) (FileJSON, error) {
 		ppq = int(mt.Resolution())
 	}
 
-	out := FileJSON{
+	out := types.FileJSON{
 		Path:   filepath.Base(path),
 		Format: int(m.Format()),
 		PPQ:    ppq,
@@ -71,7 +43,7 @@ func ReadMIDIToJSON(path string) (FileJSON, error) {
 			trackName    string
 			ch, program  uint8
 			progSet      bool
-			notes        []NoteJSON
+			notes        []types.NoteJSON
 			activeStarts = make(map[[2]uint8]struct { // (channel,key) → start info
 				start uint64
 				vel   uint8
@@ -101,7 +73,7 @@ func ReadMIDIToJSON(path string) (FileJSON, error) {
 					// Treat as NoteOff
 					k := [2]uint8{ch, key}
 					if st, ok := activeStarts[k]; ok {
-						notes = append(notes, NoteJSON{
+						notes = append(notes, types.NoteJSON{
 							Channel:       ch,
 							Key:           key,
 							Name:          midiKeyName(key),
@@ -123,7 +95,7 @@ func ReadMIDIToJSON(path string) (FileJSON, error) {
 			case msg.GetNoteOff(&ch, &key, &vel):
 				k := [2]uint8{ch, key}
 				if st, ok := activeStarts[k]; ok {
-					notes = append(notes, NoteJSON{
+					notes = append(notes, types.NoteJSON{
 						Channel:       ch,
 						Key:           key,
 						Name:          midiKeyName(key),
@@ -149,7 +121,7 @@ func ReadMIDIToJSON(path string) (FileJSON, error) {
 			progName = ""
 		}
 
-		out.Tracks = append(out.Tracks, TrackJSON{
+		out.Tracks = append(out.Tracks, types.TrackJSON{
 			Index:       ti,
 			Name:        trackName,
 			ChannelProg: progPtr,

@@ -3,45 +3,20 @@ package main
 import (
 	"fmt"
 	"log"
+	"math"
+	"os"
 	"os/exec"
 	"pitch/midi"
+	"pitch/types"
 	"sort"
+	"strconv"
 	"strings"
 )
 
-// We need to handle audio and video seperately!
-// Video should be dead simple concatenation
-// Audio we can get fancy
-//
-// ffmpeg -i ../temp/pingpong/A1.mp4 -frames:v 1 firstframe.png
-
-//	ffmpeg \
-//	  -i ../temp/pingpong/A3.mp4 \
-//	  -i ../temp/pingpong/C3.mp4 \
-//	  -loop 1 -t 3 -i firstframe.png \
-//	  -filter_complex "
-//	    [0:v]setpts=PTS-STARTPTS[v0];
-//	    [1:v]trim=0:4,setpts=PTS-STARTPTS[v1];
-//	    [2:v]fps=30,setpts=PTS-STARTPTS[v2];
-//	    [v0][v1][v2]concat=n=3:v=1:a=0[v]
-//	  " \
-//	  -map "[v]" -an \
-//	  -c:v libx264 -pix_fmt yuv420p -r 30 output.mp4
-//
-//	type NoteJSON struct {
-//		Channel       uint8  `json:"channel"`
-//		Key           uint8  `json:"key"`
-//		Name          string `json:"name"`
-//		Velocity      uint8  `json:"velocity"`
-//		StartTick     uint64 `json:"start_tick"`
-//		EndTick       uint64 `json:"end_tick"`
-//		DurationTicks uint64 `json:"duration_ticks"`
-//	}
-func BuildAudioTrackFromMIDI(notes []midi.NoteJSON, bpm float64, limit int) (string, error) {
+func BuildAudioTrackFromMIDI(notes []types.NoteJSON, bpm float64, limit int, outputDir string) (string, error) {
 	var args []string
 	var filters []string
 	var amixInputs []string
-	outputDir := "outputAudio.mp4"
 
 	// Determine total duration to build our base
 	var totalSeconds float64
@@ -102,16 +77,193 @@ func BuildAudioTrackFromMIDI(notes []midi.NoteJSON, bpm float64, limit int) (str
 
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		return "", fmt.Errorf("Failed to build audio command: %v", err)
+		return "", fmt.Errorf("failed to build audio command: %v", err)
 	}
 
 	fmt.Println(string(output))
 	return outputDir, nil
 }
 
-func SequenceMIDITrack(inputMidiPath string, trackIndex int) {
+func BuildVideoTrackFromMIDI(notes []types.NoteJSON, bpm float64, limit int, outputDir string) (string, error) {
+	// Apply limit
+	if limit < 1 || limit > len(notes) {
+		limit = len(notes)
+	}
 
-	BPM := 90.0
+	fps := 30.0
+	frameDuration := 1.0 / fps
+
+	// Build timeline clips with frame-accurate timing
+	var clips []types.TimelineClip
+	hasInitialRest := notes[0].StartTick > 0
+
+	// If there's an initial rest, add a freeze frame clip
+	if hasInitialRest {
+		restDuration := ticksToSeconds(notes[0].StartTick, bpm)
+		clips = append(clips, types.TimelineClip{
+			StartSec: 0,
+			EndSec:   restDuration,
+			Source:   "temp/pingpong/" + notes[0].Name + ".mp4", // Will use first frame
+		})
+		fmt.Printf("Initial rest: freeze frame for %.6fs\n", restDuration)
+	}
+
+	for i := 0; i < limit; i++ {
+		startSec := ticksToSeconds(notes[i].StartTick, bpm)
+
+		// Extend clip to the start of the next note (or use actual end for last note)
+		var endSec float64
+		if i < limit-1 {
+			// Hold this clip until the next note starts
+			endSec = ticksToSeconds(notes[i+1].StartTick, bpm)
+		} else {
+			// Last note: use its actual end time
+			endSec = ticksToSeconds(notes[i].EndTick, bpm)
+		}
+
+		clips = append(clips, types.TimelineClip{
+			StartSec: startSec,
+			EndSec:   endSec,
+			Source:   "temp/pingpong/" + notes[i].Name + ".mp4",
+		})
+	}
+
+	// Build ffmpeg command with frame-accurate timing
+	var args []string
+	var filterParts []string
+	var concatInputs []string
+	offBy := 0.0
+	for i, clip := range clips {
+		// Use stream_loop to allow extending clips beyond their natural length
+		args = append(args, "-stream_loop", "-1", "-i", clip.Source)
+
+		// Calculate frame-accurate timing
+		startFrame := clip.StartSec / frameDuration
+		endFrame := clip.EndSec / frameDuration
+		frameCount := endFrame - startFrame
+
+		actualFrameCount := math.Round(frameCount)
+
+		// Keep track of the error and add periodic corrections to stay synced
+		offBy += (actualFrameCount - frameCount)
+		if offBy > frameDuration {
+			actualFrameCount -= 1
+			offBy -= 1
+		}
+		if offBy < -frameDuration {
+			actualFrameCount += 1
+			offBy += 1
+		}
+		actualDuration := (actualFrameCount * frameDuration)
+
+		// For the initial rest freeze frame
+		var filter string
+		if i == 0 && hasInitialRest {
+			filter = fmt.Sprintf("[%d:v]trim=0:0.001,setpts=PTS-STARTPTS,loop=loop=-1:size=1,trim=0:%.6f,setpts=PTS-STARTPTS[v%d]",
+				i, actualDuration, i)
+			fmt.Printf("Clip %d: FREEZE FRAME from %.6fs to %.6fs (actual: %.6fs)\n",
+				i, clip.StartSec, clip.EndSec, actualDuration)
+		} else {
+			// Regular clip: trim to frame-accurate duration
+			filter = fmt.Sprintf("[%d:v]trim=0:%.6f,setpts=PTS-STARTPTS[v%d]", i, actualDuration, i)
+			noteIdx := i
+			if hasInitialRest {
+				noteIdx = i - 1
+			}
+			fmt.Printf("Clip %d: %s from %.6fs to %.6fs (actual: %.6fs)\n",
+				i, notes[noteIdx].Name, clip.StartSec, clip.EndSec, actualDuration)
+		}
+
+		filterParts = append(filterParts, filter)
+		concatInputs = append(concatInputs, fmt.Sprintf("[v%d]", i))
+	}
+	fmt.Printf("Total off by: %.6fs\n", offBy)
+
+	// Build complete filter_complex with frame-accurate concat
+	filterComplex := strings.Join(filterParts, "; ")
+	filterComplex += "; " + strings.Join(concatInputs, "") + fmt.Sprintf("concat=n=%d:v=1:a=0,settb=1/%d[v]", len(clips), int(fps))
+
+	args = append(args,
+		"-filter_complex", filterComplex,
+		"-map", "[v]",
+		"-an",
+		"-c:v", "libx264",
+		"-pix_fmt", "yuv420p",
+		"-r", fmt.Sprintf("%.0f", fps),
+		"-threads", "1",
+		outputDir,
+	)
+
+	cmd := exec.Command("ffmpeg", args...)
+
+	log.Println(cmd)
+
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("failed to build video command: %v\n%s", err, string(output))
+	}
+
+	fmt.Println(string(output))
+	fmt.Printf("Total off by: %.6fs\n", offBy)
+	fmt.Printf("Total off by: %.6fs\n", offBy)
+	fmt.Printf("Total off by: %.6fs\n", offBy)
+	return outputDir, nil
+}
+
+func BuildTrackFromMIDI(notes []types.NoteJSON, bpm float64, limit int, outputPath string) (string, error) {
+	// Create temporary directory for intermediate files
+	tempDir := "temp/build"
+	os.MkdirAll(tempDir, 0755)
+
+	audioTempPath := tempDir + "/audio_temp.mp4"
+	videoTempPath := tempDir + "/video_temp.mp4"
+
+	fmt.Println("Building audio track...")
+	_, err := BuildAudioTrackFromMIDI(notes, bpm, limit, audioTempPath)
+	if err != nil {
+		return "", fmt.Errorf("failed to build audio track: %v", err)
+	}
+
+	fmt.Println("Building video track...")
+	_, err = BuildVideoTrackFromMIDI(notes, bpm, limit, videoTempPath)
+	if err != nil {
+		return "", fmt.Errorf("failed to build video track: %v", err)
+	}
+
+	fmt.Println("Combining audio and video...")
+	// Combine audio and video into final output
+	cmd := exec.Command("ffmpeg",
+		"-i", videoTempPath,
+		"-i", audioTempPath,
+		"-c:v", "copy",
+		"-c:a", "copy",
+		"-map", "0:v:0",
+		"-map", "1:a:0",
+		outputPath,
+	)
+
+	// log.Println(cmd)
+
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("failed to combine audio and video: %v\n%s", err, string(output))
+	}
+
+	// fmt.Println(string(output))
+
+	// Clean up temporary files
+	os.Remove(audioTempPath)
+	os.Remove(videoTempPath)
+
+	fmt.Println("Track built successfully at", outputPath)
+	return outputPath, nil
+}
+
+func SequenceMIDITrack(inputMidiPath string, trackIndex int) {
+	strippedPath := strings.Split(inputMidiPath, ".")[0]
+	strippedPath = strings.Split(strippedPath, "/")[1]
+
+	BPM := 50.0
 	fj, err := midi.ReadMIDIToJSON(inputMidiPath)
 	if err != nil {
 		log.Fatal(err)
@@ -123,66 +275,14 @@ func SequenceMIDITrack(inputMidiPath string, trackIndex int) {
 		return notes[i].StartTick < notes[j].StartTick
 	}) //They're probably already sorted but whatever
 
-	outputDir, err := BuildAudioTrackFromMIDI(notes, BPM, 150)
+	os.MkdirAll("output/"+strippedPath, 0755)
+
+	outputPath := "output/" + strippedPath + "/track" + strconv.Itoa(trackIndex) + ".mp4"
+
+	_, err = BuildTrackFromMIDI(notes, BPM, 0, outputPath)
 	if err != nil {
 		log.Fatal(err)
 	}
-
-	fmt.Println("Audio track built at", outputDir)
-
-	return
-
-	type VideoClip struct {
-		StartTick     uint64 `json:"start_tick"`
-		EndTick       uint64 `json:"end_tick"`
-		Source        string `json:"source"`
-		DurationTicks uint64 `json:"duration_ticks"`
-	}
-	// TODO: check if we need a +1 padding around all tick differentials
-	// WELCOME TO THE SWAMP OF OFF-BY-ONE ERRORS
-	// Ultimately, since ticks are shorter than frames, this is providing a great deal of uneccesary overhead.
-	sequence := []VideoClip{}
-	if notes[0].StartTick > 0 {
-		sequence = append(sequence, VideoClip{StartTick: 0, EndTick: notes[0].StartTick - 1, Source: "firstframe.png", DurationTicks: notes[0].StartTick - 1})
-	}
-
-	// Jesus
-	for i, _ := range notes {
-		// fmt.Printf("%s starts at %d\n", notes[i].Name, notes[i].StartTick)
-		if i > len(notes)-2 {
-			sequence = append(sequence, VideoClip{StartTick: notes[i].StartTick, EndTick: notes[i].EndTick, Source: notes[i].Name + ".mp4", DurationTicks: notes[i].EndTick - notes[i].StartTick})
-			break
-		}
-		if int(notes[i+1].StartTick)-int(notes[i].EndTick) > 1 { // If the next note's start tick is more than 1 away
-			sequence = append(sequence, VideoClip{StartTick: notes[i].StartTick, EndTick: notes[i].EndTick, Source: notes[i].Name + ".mp4", DurationTicks: notes[i].EndTick - notes[i].StartTick})
-			sequence = append(sequence, VideoClip{StartTick: notes[i].EndTick + 1, EndTick: notes[i+1].StartTick - 1, Source: "firstframe.png", DurationTicks: notes[i+1].StartTick - notes[i].EndTick - 2})
-		} else if int(notes[i+1].StartTick)-int(notes[i].EndTick) < 0 { // If the next note overlaps with this one, cut our note short
-			sequence = append(sequence, VideoClip{StartTick: notes[i].StartTick, EndTick: notes[i+1].StartTick - 1, Source: notes[i].Name + ".mp4", DurationTicks: notes[i+1].StartTick - notes[i].StartTick - 1})
-		} else {
-			sequence = append(sequence, VideoClip{StartTick: notes[i].StartTick, EndTick: notes[i].EndTick, Source: notes[i].Name + ".mp4", DurationTicks: notes[i].EndTick - notes[i].StartTick})
-		}
-	}
-
-	command := "ffmpeg"
-	filter_complex := "-filter_complex \""
-	filter_complex_ext := ""
-	for i, _ := range sequence {
-		if i > 100 {
-			break
-		}
-		fmt.Println(sequence[i])
-		if sequence[i].Source == "firstframe.png" {
-			command = fmt.Sprintf("%s -loop 1 -t %.2f -i temp/pingpong/firstframe.png", command, ticksToSeconds(sequence[i].DurationTicks, BPM))
-			filter_complex = fmt.Sprintf("%s [%d:v]fps=30,setpts=PTS-STARTPTS[v%d];", filter_complex, i, i)
-		} else {
-			command = fmt.Sprintf("%s -i %s", command, "temp/pingpong/"+sequence[i].Source)
-			filter_complex = fmt.Sprintf("%s [%d:v]trim=0:%.2f,setpts=PTS-STARTPTS[v%d];", filter_complex, i, ticksToSeconds(sequence[i].DurationTicks, BPM), i)
-		}
-		filter_complex_ext = fmt.Sprintf("%s[v%d]", filter_complex_ext, i)
-	}
-	command = fmt.Sprintf("%s %s %sconcat=n=%d:v=1:a=0[v] \" -map \"[v]\" -an -c:v libx264 -pix_fmt yuv420p -r 30 testink.mp4", command, filter_complex, filter_complex_ext, 101)
-
-	fmt.Println(command)
 }
 
 func ticksToSeconds(ticks uint64, bpm float64) float64 {
@@ -212,7 +312,8 @@ func getVideoDuration(filepath string) (float64, error) {
 
 func main() {
 
-	SequenceMIDITrack("inputs/desafinado.mid", 1)
+	SequenceMIDITrack("inputs/bach-liszt-prelud.mid", 1)
+
 	//ffmpeg -i input.mp4 -vf "scale=1920:1080,fps=60" -vframes 1 firstframe.png
 	//ffmpeg -loop 1 -i firstframe.png -f lavfi -t 180 \
 	// -i anullsrc=channel_layout=stereo:sample_rate=44100 \
