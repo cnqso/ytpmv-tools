@@ -37,10 +37,11 @@ import (
 //		EndTick       uint64 `json:"end_tick"`
 //		DurationTicks uint64 `json:"duration_ticks"`
 //	}
-func BuildAudioCommand(notes []midi.NoteJSON, bpm float64, limit int) []string {
+func BuildAudioTrackFromMIDI(notes []midi.NoteJSON, bpm float64, limit int) (string, error) {
 	var args []string
 	var filters []string
 	var amixInputs []string
+	outputDir := "outputAudio.mp4"
 
 	// Determine total duration to build our base
 	var totalSeconds float64
@@ -92,15 +93,25 @@ func BuildAudioCommand(notes []midi.NoteJSON, bpm float64, limit int) []string {
 		"-filter_complex", filterComplex,
 		"-map", "[outa]",
 		"-c:a", "aac",
-		"outputAudio.mp4",
+		outputDir,
 	)
 
-	return args
+	cmd := exec.Command("ffmpeg", args...)
+
+	log.Println(cmd)
+
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("Failed to build audio command: %v", err)
+	}
+
+	fmt.Println(string(output))
+	return outputDir, nil
 }
 
 func SequenceMIDI(inputMidiPath string) {
 
-	BPM := 40.0
+	BPM := 90.0
 	fj, err := midi.ReadMIDIToJSON(inputMidiPath)
 	if err != nil {
 		log.Fatal(err)
@@ -112,17 +123,12 @@ func SequenceMIDI(inputMidiPath string) {
 		return notes[i].StartTick < notes[j].StartTick
 	}) //They're probably already sorted but whatever
 
-	args := BuildAudioCommand(notes, BPM, 20)
-	cmd := exec.Command("ffmpeg", args...)
-
-	log.Println(cmd)
-
-	output, err := cmd.CombinedOutput()
+	outputDir, err := BuildAudioTrackFromMIDI(notes, BPM, 150)
 	if err != nil {
-		fmt.Println(err)
+		log.Fatal(err)
 	}
 
-	fmt.Println(output)
+	fmt.Println("Audio track built at", outputDir)
 
 	return
 
@@ -206,7 +212,7 @@ func getVideoDuration(filepath string) (float64, error) {
 
 func main() {
 
-	SequenceMIDI("inputs/bach-liszt-prelud.mid")
+	SequenceMIDI("inputs/desafinado.mid")
 	//ffmpeg -i input.mp4 -vf "scale=1920:1080,fps=60" -vframes 1 firstframe.png
 	//ffmpeg -loop 1 -i firstframe.png -f lavfi -t 180 \
 	// -i anullsrc=channel_layout=stereo:sample_rate=44100 \
